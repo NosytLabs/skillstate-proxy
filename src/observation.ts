@@ -23,9 +23,8 @@ function toolRecord(message: any): Record<string, unknown> {
 
 /**
  * Return O_t: the newest environment observation only.
- * For native parallel tools, the environment observation is the whole contiguous
- * result batch plus the immediately preceding assistant tool-call record so call
- * ids stay paired with results.
+ * For tools, keep the active environment turn (results and accompanying user
+ * text) plus the preceding assistant calls so call ids stay paired with results.
  */
 export function latestObservation(messages: any[]): string {
   if (!Array.isArray(messages) || messages.length === 0) return "";
@@ -33,17 +32,23 @@ export function latestObservation(messages: any[]): string {
   while (end >= 0 && messages[end]?.role === "system") end--;
   if (end < 0) return "";
 
-  if (messages[end]?.role === "tool") {
+  if (messages[end]?.role === "tool" || messages[end]?.role === "user") {
     let start = end;
-    while (start > 0 && messages[start - 1]?.role === "tool") start--;
-    const toolResults = messages.slice(start, end + 1).map(toolRecord);
-    const previous = start > 0 ? messages[start - 1] : undefined;
-    return JSON.stringify({
-      ...(previous?.role === "assistant" && Array.isArray(previous?.tool_calls)
-        ? { assistant: assistantRecord(previous) }
-        : {}),
-      tool_results: toolResults,
-    });
+    while (start > 0 && ["tool", "user"].includes(messages[start - 1]?.role)) start--;
+    const turn = messages.slice(start, end + 1);
+    const toolResults = turn.filter(message => message?.role === "tool").map(toolRecord);
+    if (toolResults.length) {
+      const userMessages = turn.filter(message => message?.role === "user")
+        .map(message => ({ role: "user", content: message.content ?? "" }));
+      const previous = start > 0 ? messages[start - 1] : undefined;
+      return JSON.stringify({
+        ...(previous?.role === "assistant" && Array.isArray(previous?.tool_calls)
+          ? { assistant: assistantRecord(previous) }
+          : {}),
+        tool_results: toolResults,
+        ...(userMessages.length ? { user_messages: userMessages } : {}),
+      });
+    }
   }
 
   const message = messages[end];
