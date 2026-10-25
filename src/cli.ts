@@ -36,6 +36,7 @@ OPTIONS
   --port <number>     Listen port, 0-65535 (default 8789)
   --upstream <url>    Upstream HTTP(S) API base URL
   --schema <keys>     Comma-separated fixed state keys
+  --audit-log <path>  Opt in to sensitive per-attempt JSONL audit records
   --verbose           Enable request metadata logging (never message bodies/keys)
 
 ENVIRONMENT
@@ -46,6 +47,7 @@ ENVIRONMENT
   SKILLSTATE_INITIAL_STATE
   SKILLSTATE_CONFIG
   SKILLSTATE_VERBOSE
+  SKILLSTATE_AUDIT_LOG
 
 ENDPOINTS
   POST   /v1/chat/completions
@@ -115,6 +117,9 @@ export function parseArgs(argv: string[]): CliArgs {
       case "--verbose":
         cfg.verbose = true;
         break;
+      case "--audit-log":
+        cfg.auditLogPath = requiredValue(args, ++i, "--audit-log");
+        break;
       default:
         throw new CliConfigError(`unknown option: ${arg}. Run with --help for usage.`);
     }
@@ -163,6 +168,7 @@ export function loadConfig(cliArgs: CliArgs): Partial<ProxyConfig> {
   }
 
   const envConfig: Partial<ProxyConfig> = {};
+  if (process.env.SKILLSTATE_AUDIT_LOG !== undefined) envConfig.auditLogPath = process.env.SKILLSTATE_AUDIT_LOG;
   if (process.env.SKILLSTATE_PORT !== undefined) envConfig.listenPort = parsePort(process.env.SKILLSTATE_PORT, "SKILLSTATE_PORT");
   if (process.env.SKILLSTATE_UPSTREAM) {
     envConfig.upstreams = [{

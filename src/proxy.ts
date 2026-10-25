@@ -20,6 +20,7 @@ import {
   type StateValueKind,
 } from "./state.js";
 import { latestObservation } from "./observation.js";
+import { AuditLog } from "./audit-log.js";
 import { estimateTokens, extractUsage } from "./token-estimate.js";
 import { CostLedger } from "./cost-ledger.js";
 import { CircuitBreaker, type CircuitBreakerConfig } from "./circuit-breaker.js";
@@ -63,6 +64,7 @@ export interface ProxyConfig {
   initialState: Record<string, unknown>;
   discardReasoning: boolean;
   costLedgerPath: string;
+  auditLogPath?: string;
   maxRetries?: number;
   maxBodyBytes?: number;
   sessionTtlMs?: number;
@@ -378,6 +380,7 @@ export interface ProxyResult {
 export async function startProxy(cfg: Partial<ProxyConfig> = {}): Promise<ProxyResult> {
   const merged = { ...DEFAULT_CONFIG, ...cfg } as RuntimeConfig;
   const config = normalizeConfigValues(merged as any) as RuntimeConfig;
+  const audit = config.auditLogPath ? new AuditLog(config.auditLogPath) : undefined;
   const ledger = new CostLedger(config.costLedgerPath);
   const store = new SessionStore({ stateDir: config.stateDir, ttlMs: config.sessionTtlMs, maxStateBytes: config.maxStateBytes, maxSessionBytes: config.maxStateBytes + config.maxBodyBytes + 65_536 });
   const upstreams = [...config.upstreams].sort((a, b) => a.priority - b.priority);
@@ -422,6 +425,7 @@ export async function startProxy(cfg: Partial<ProxyConfig> = {}): Promise<ProxyR
     try {
       if (config.cors) {
         setCors(res);
+        if (audit) res.setHeader("access-control-expose-headers", `${res.getHeader("access-control-expose-headers")}, x-skillstate-audit`);
         if (req.method === "OPTIONS") {
           res.statusCode = 204;
           res.end();
@@ -586,7 +590,34 @@ export async function startProxy(cfg: Partial<ProxyConfig> = {}): Promise<ProxyR
 
         // Work on a detached candidate. A failed durable save must not mutate the cache.
         session = structuredClone(session);
-        const { body: rewritten } = rewriteBody(normalized.raw, session);
+        const { body: rewritten, observation } = rewriteBody(normalized.raw, session);
+        const auditBefore = audit ? structuredClone(session) : undefined;
+        const auditRequestId = audit ? randomUUID() : "";
+        let auditAttempt = 1, auditedAttempt = 0, auditFailed = false;
+        const writeAudit = (transition: TransitionResult, content: string, toolCalls: any[], persisted: boolean, errors: string[] = []) => {
+          if (!audit || !auditBefore) return;
+          const parsed = parsePaperTransition(content);
+          try {
+            audit.append({ version: 1, ts: new Date().toISOString(), session: sid, requestId: auditRequestId,
+              attempt: auditAttempt, stepBefore: auditBefore.step, stepAfter: persisted ? session.step : auditBefore.step,
+              status: transition.status, committed: persisted, observation, stateBefore: auditBefore.state,
+              statePatch: parsed.transition?.state_patch ?? null, stateAfter: persisted ? session.state : auditBefore.state,
+              response: { content, toolCalls }, errors: [...transition.errors, ...errors] });
+          } catch (error: any) {
+            auditFailed = true;
+            console.error(`[skillstate] audit write failed sid=${sid}: ${error?.message ?? String(error)}`);
+          }
+          auditedAttempt = auditAttempt;
+          if (!res.headersSent && !res.destroyed) res.setHeader("x-skillstate-audit", auditFailed ? "failed" : "written");
+        };
+        const auditHeaders = (): Record<string, string> => audit ? { "x-skillstate-audit": auditFailed ? "failed" : "written" } : {};
+        const readForAudit = async (selected: SelectedUpstream) => {
+          try { return await readSelected(selected); }
+          catch (error: any) {
+            writeAudit({ status: "invalid", errors: [`response read failed: ${error?.message ?? String(error)}`], committed: false }, "", [], false);
+            throw error;
+          }
+        };
         let requestBody = JSON.stringify(rewritten);
         const estimated = estimateTokens(requestBody);
         const wantsStream = body?.stream === true;
@@ -600,10 +631,11 @@ export async function startProxy(cfg: Partial<ProxyConfig> = {}): Promise<ProxyR
           meterTransportAttempts(ledger, totals, selected.attempts, upstreams, modelFromBody(body));
         } catch (error) {
           if (error instanceof TransportError) {
+            writeAudit({ status: "invalid", errors: [error.message], committed: false }, error.body, [], false);
             meterTransportAttempts(ledger, totals, error.attempts, upstreams, modelFromBody(body));
             res.statusCode = error.status;
             res.setHeader("content-type", "application/json");
-            setCommonHeaders(res, sid, session, "none", "invalid", [error.message], costHeaders(totals));
+            setCommonHeaders(res, sid, session, "none", "invalid", [error.message], { ...costHeaders(totals), ...auditHeaders() });
             res.end(error.body);
             return;
           }
@@ -614,7 +646,9 @@ export async function startProxy(cfg: Partial<ProxyConfig> = {}): Promise<ProxyR
           res.statusCode = selected.response.status;
           copyUpstreamResponseHeaders(selected.response, res);
           setCommonHeaders(res, sid, session, selected.upstream.name, "invalid", [], costHeaders(totals));
-          const text = await readSelected(selected);
+          const text = await readForAudit(selected);
+          writeAudit({ status: "invalid", errors: [`upstream HTTP ${selected.response.status}`], committed: false }, text, [], false);
+          for (const [name, value] of Object.entries(auditHeaders())) res.setHeader(name, value);
           res.end(text);
           return;
         }
@@ -630,6 +664,10 @@ export async function startProxy(cfg: Partial<ProxyConfig> = {}): Promise<ProxyR
           copyUpstreamResponseHeaders(selected.response, res);
           res.setHeader("content-type", isAnthropic ? "text/event-stream" : contentType);
           setCommonHeaders(res, sid, session, upstream.name, "pending", [], costHeaders(totals));
+          if (audit) {
+            res.setHeader("x-skillstate-audit", "pending");
+            res.setHeader("trailer", "x-skillstate-audit");
+          }
 
           const onClose = () => {
             if (!res.writableEnded) selected.controller.abort(new Error("downstream client disconnected"));
@@ -671,12 +709,30 @@ export async function startProxy(cfg: Partial<ProxyConfig> = {}): Promise<ProxyR
             const transition: TransitionResult = observed.truncated
               ? { status: "invalid", errors: ["stream capture exceeded byte limit"], committed: false }
               : evaluateTransition(session, observed.content, observed.toolCalls, config);
-            if (transition.committed) store.save(sid, session);
+            try { if (transition.committed) store.save(sid, session); }
+            catch (error: any) {
+              writeAudit(transition, observed.content, observed.toolCalls, false, [`state save failed: ${error?.message ?? String(error)}`]);
+              throw error;
+            }
+            writeAudit(transition, observed.content, observed.toolCalls, transition.committed);
             if (config.verbose && transition.status === "invalid") {
               console.warn(`[skillstate] streamed transition invalid sid=${sid}: ${transition.errors.join("; ")}`);
             }
+            if (audit) res.addTrailers(auditHeaders());
             res.end();
           } catch (error: any) {
+            if (audit && auditedAttempt !== auditAttempt) {
+              let content = "", toolCalls: any[] = [];
+              const errors = [error?.message ?? String(error)];
+              try {
+                const partial = observer.result();
+                content = partial.content;
+                toolCalls = partial.toolCalls;
+              } catch (captureError: any) {
+                errors.push(`partial capture unavailable: ${captureError?.message ?? String(captureError)}`);
+              }
+              writeAudit({ status: "invalid", errors, committed: false }, content, toolCalls, false);
+            }
             selected.controller.abort(error);
             if (!res.headersSent) {
               res.statusCode = 502;
@@ -693,13 +749,14 @@ export async function startProxy(cfg: Partial<ProxyConfig> = {}): Promise<ProxyR
         }
 
         let finalSelected = selected;
-        let finalText = await readSelected(selected);
+        let finalText = await readForAudit(selected);
         let finalJson: any;
         try { finalJson = JSON.parse(finalText); }
         catch {
+          writeAudit({ status: "invalid", errors: ["upstream response was not JSON"], committed: false }, finalText, [], false);
           res.statusCode = selected.response.status;
           copyUpstreamResponseHeaders(selected.response, res);
-          setCommonHeaders(res, sid, session, selected.upstream.name, "invalid", ["upstream response was not JSON"], costHeaders(totals));
+          setCommonHeaders(res, sid, session, selected.upstream.name, "invalid", ["upstream response was not JSON"], { ...costHeaders(totals), ...auditHeaders() });
           res.end(finalText);
           return;
         }
@@ -713,6 +770,7 @@ export async function startProxy(cfg: Partial<ProxyConfig> = {}): Promise<ProxyR
         meterGeneration(ledger, totals, selected.upstream as UpstreamConfig, modelFromBody(body, finalJson?.model), finalText, "generation");
 
         while (toolCalls.length === 0 && transition.status === "invalid" && retriesUsed < config.maxRetries) {
+          writeAudit(transition, content, toolCalls, false);
           requestBody = correctionRequest(requestBody, transition.errors);
           let retrySelected: SelectedUpstream;
           try {
@@ -721,18 +779,26 @@ export async function startProxy(cfg: Partial<ProxyConfig> = {}): Promise<ProxyR
           } catch (error) {
             if (error instanceof TransportError) {
               meterTransportAttempts(ledger, totals, error.attempts, upstreams, modelFromBody(body, finalJson?.model));
+              auditAttempt++;
+              writeAudit({ status: "invalid", errors: [error.message], committed: false }, error.body, [], false);
               break;
             }
             throw error;
           }
           if (retrySelected.response.status >= 400) {
+            auditAttempt++;
+            writeAudit({ status: "invalid", errors: [`upstream correction HTTP ${retrySelected.response.status}`], committed: false }, "", [], false);
             retrySelected.finish();
             break;
           }
-          const retryText = await readSelected(retrySelected);
+          auditAttempt++;
+          const retryText = await readForAudit(retrySelected);
           let retryJson: any;
           try { retryJson = JSON.parse(retryText); }
-          catch { break; }
+          catch {
+            writeAudit({ status: "invalid", errors: ["upstream correction response was not JSON"], committed: false }, retryText, [], false);
+            break;
+          }
 
           retriesUsed += 1;
           finalSelected = retrySelected;
@@ -747,7 +813,12 @@ export async function startProxy(cfg: Partial<ProxyConfig> = {}): Promise<ProxyR
         }
 
         transition = evaluateTransition(session, content, toolCalls, config);
-        if (transition.committed) store.save(sid, session);
+        try { if (transition.committed) store.save(sid, session); }
+        catch (error: any) {
+          writeAudit(transition, content, toolCalls, false, [`state save failed: ${error?.message ?? String(error)}`]);
+          throw error;
+        }
+        if (auditedAttempt !== auditAttempt) writeAudit(transition, content, toolCalls, transition.committed);
 
         let outputJson = finalJson;
         if (isAnthropic) outputJson = denormalizeResponse(normalized, finalJson);
@@ -755,7 +826,7 @@ export async function startProxy(cfg: Partial<ProxyConfig> = {}): Promise<ProxyR
         res.statusCode = finalSelected.response.status;
         copyUpstreamResponseHeaders(finalSelected.response, res);
         res.setHeader("content-type", "application/json");
-        const extras = costHeaders(totals);
+        const extras = { ...costHeaders(totals), ...auditHeaders() };
         if (retriesUsed > 0) extras["x-skillstate-retries"] = String(retriesUsed);
         if (transition.action) extras["x-skillstate-action"] = transition.action.slice(0, 200);
         setCommonHeaders(res, sid, session, finalSelected.upstream.name, transition.status, transition.errors, extras);

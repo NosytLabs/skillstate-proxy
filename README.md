@@ -47,6 +47,8 @@ The state merge replaces arrays, recursively merges objects, and deletes a key w
 
 **This is not a lossless transcript archive.** A fact not preserved in state may be unavailable later. Keep a separate audit record when verbatim evidence or the complete sequence of actions matters. A list of allowed keys alone does not bound the size of values, arrays or observations; do not infer a fixed token budget or constant response time from that list.
 
+Opt-in [audit mode](docs/audit-mode.md) writes the observation, model response, proposed patch, and state before/after each evaluated attempt to JSONL: `skillstate --audit-log ./audit/steps.jsonl`. It is off by default and does not restore dropped facts. The file can contain sensitive task data and reasoning.
+
 ## When this is the wrong tool
 
 - You cannot specify which facts must survive to the next turn.
@@ -68,8 +70,9 @@ Start with [skillstate.json.example](skillstate.json.example). Never commit real
 | `SKILLSTATE_INITIAL_STATE` | Initial state encoded as JSON |
 | `SKILLSTATE_CONFIG` | Configuration file path |
 | `SKILLSTATE_VERBOSE` | Verbose logging switch |
+| `SKILLSTATE_AUDIT_LOG` | Opt-in JSONL audit file path; unset by default |
 
-The CLI also accepts `--config`, `--upstream`, `--port`, `--schema` and `--verbose`. For overlapping settings, precedence is CLI flags, environment variables, configuration file, then defaults. Consult the installed version's help for supported values.
+The CLI also accepts `--config`, `--upstream`, `--port`, `--schema`, `--verbose` and `--audit-log`. For overlapping settings, precedence is CLI flags, environment variables, configuration file, then defaults. Consult the installed version's help for supported values.
 
 State is persisted locally and can contain sensitive task information. The upstream receives the rewritten context. Keep the listener private and review [SECURITY.md](SECURITY.md) before deployment. This project is not a multi-tenant security boundary merely because it has session IDs.
 

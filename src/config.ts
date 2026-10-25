@@ -46,6 +46,7 @@ export type NormalizableConfig = {
   listenPort: number;
   stateDir: string;
   costLedgerPath: string;
+  auditLogPath?: string;
   upstreams: Array<{ name: string; url: string; priority: number; [key: string]: unknown }>;
   schema: string[];
   initialState: Record<string, unknown>;
@@ -74,6 +75,7 @@ export function normalizeConfigValues<T extends NormalizableConfig>(input: T): T
   requireInteger("listenPort", input.listenPort, 0, 65_535);
   if (!input.stateDir || typeof input.stateDir !== "string") throw new Error("stateDir must be a path string");
   if (!input.costLedgerPath || typeof input.costLedgerPath !== "string") throw new Error("costLedgerPath must be a path string");
+  if (input.auditLogPath !== undefined && (typeof input.auditLogPath !== "string" || !input.auditLogPath.trim())) throw new Error("auditLogPath must be a nonempty path string");
   if (!Array.isArray(input.upstreams) || input.upstreams.length === 0) throw new Error("at least one upstream is required");
   for (const upstream of input.upstreams) {
     if (!upstream || typeof upstream.name !== "string" || !upstream.name) throw new Error("upstream name is required");
@@ -111,6 +113,7 @@ export function normalizeConfigValues<T extends NormalizableConfig>(input: T): T
     initialState,
     stateDir: expandHomePath(input.stateDir),
     costLedgerPath: expandHomePath(input.costLedgerPath),
+    ...(input.auditLogPath !== undefined ? { auditLogPath: expandHomePath(input.auditLogPath) } : {}),
     schema: input.schema.length ? [...input.schema] : Object.keys(input.initialState),
     upstreams: input.upstreams.map(u => ({ ...u })),
     maxBodyBytes,

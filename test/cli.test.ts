@@ -12,7 +12,9 @@ function run(args: string[], extraEnv: Record<string, string> = {}) {
   Object.assign(env, extraEnv);
   // Use the supported Node loader directly; the tsx executable additionally
   // creates an IPC socket, which may be unavailable in restricted environments.
-  return spawnSync(process.execPath, ["--import", "tsx", cli, ...args], { encoding: "utf8", env: env as NodeJS.ProcessEnv, timeout: 1500 });
+  // This checks CLI behavior, not startup latency. Windows loader startup can
+  // exceed 1.5s while the full suite runs subprocess-heavy benchmark tests.
+  return spawnSync(process.execPath, ["--import", "tsx", cli, ...args], { encoding: "utf8", env: env as NodeJS.ProcessEnv, timeout: 10_000 });
 }
 
 describe("CLI validation", () => {
