@@ -6,9 +6,9 @@ A local HTTP proxy for agent workflows that can represent their progress as expl
 
 ## What it does
 
-The proxy sits between a client and a configured model provider. It builds context from the task specification, the session's JSON state and the latest observation, then extracts a `state_patch` from the model's response.
+**measured-here (offline HTTP tests):** The proxy builds context from the task specification, the session's JSON state and the latest observation, then extracts a `state_patch` from the model's response. [Tool-loop trace](docs/tool-loop-trace.md).
 
-This can reduce repeated history on a suitable workload. **Savings, latency, accuracy and provider compatibility are not guaranteed.** State design, observation size, model output, retries, output tokens and billing rules all affect the result.
+**extrapolated (conditional):** Removing repeated history may reduce token use on a suitable workload. **Savings, latency, accuracy and provider compatibility are not guaranteed.** State design, observation size, model output, retries, output tokens and billing rules all affect the result. This README reports no live savings or accuracy measurement for the current source. [Claim audit](docs/claims-audit.md).
 
 This repository contains software you run yourself. The GitHub Pages site is **not a hosted inference API**. Requests to the configured upstream may incur charges. `skillstate-proxy` and the separately maintained npm package `skillstate` are different projects.
 
@@ -30,6 +30,8 @@ skillstate --schema step,notes,findings
 
 The default listener is `127.0.0.1:8789`. A compatible chat client uses `http://127.0.0.1:8789/v1` as its API base and a model supported by the configured upstream. Verify a short synthetic workflow before using sensitive data. A source checkout and the published npm package can contain different revisions.
 
+Registry check on 2026-10-25: npm's latest release is `0.1.2`; its bundled README and code predate this source's changes. Its savings and compatibility claims are not validation of this checkout. Use [Verify from source](#verify-from-source) for the changes described here; no new npm release was published by this work.
+
 ## State contract
 
 Example model response:
@@ -44,6 +46,14 @@ Example model response:
 The state merge replaces arrays, recursively merges objects, and deletes a key when its patch value is null. Resend the full array when a list must survive. The runtime constructs subsequent context from the retained state rather than replaying the full transcript.
 
 **This is not a lossless transcript archive.** A fact not preserved in state may be unavailable later. Keep a separate audit record when verbatim evidence or the complete sequence of actions matters. A list of allowed keys alone does not bound the size of values, arrays or observations; do not infer a fixed token budget or constant response time from that list.
+
+## When this is the wrong tool
+
+- You cannot specify which facts must survive to the next turn.
+- Details often become relevant only after they have been discarded.
+- You need a verbatim transcript or proof of every action without a separate record.
+- A short conversation leaves little repeated history to remove.
+- Your client cannot supply the active assistant calls and corresponding tool results, or your provider cannot follow the transition contract.
 
 ## Configuration
 
@@ -103,18 +113,19 @@ Install Playwright and its Chromium browser in a development environment first. 
 
 ## Benchmarks and research
 
-[Conversation benchmark](test/benchmark.ts) · [Tool-loop benchmark](test/benchmark-tools.ts) · [Research notes](references/skill-state-paper.md)
+[Repeated benchmark](test/benchmark.ts) · [Measurement method](docs/benchmark-method.md) · [Research notes](references/skill-state-paper.md)
 
-Live benchmarks require explicit provider configuration and can cost money:
+Live benchmarks require `SKILLSTATE_UPSTREAM`, `SKILLSTATE_API_KEY`, and `SKILLSTATE_MODEL` and can cost money:
 
 ```sh
-npm run bench -- 50
-npm run bench:tools -- 20
+npm run bench -- 5,20,50 --repeats 3 --output results.json
 ```
 
 Retain the source revision, workload, model, state schema, raw provider usage, retries, quality scores and failures with any result. Compare total billed input/output costs, not just one prompt count. Historical measurements remain in Git history; they are not a promise for another workload or a current price quote.
 
-The project draws on the [SKILL.state paper](https://arxiv.org/abs/2608.26263). Research results do not establish this implementation's accuracy or universal compatibility. Avoid this approach when you cannot define the retained state, when important details only become relevant later, or when short conversations do not justify the overhead.
+**measured-here (method, not a savings result):** The repeated harness runs text and tool workloads with at least three repeats, counts provider-reported input/output usage across attempts, and prints means, sample variances, retries and elapsed time. Missing usage or failed steps invalidate savings comparisons. Local fixture tests verify this accounting; they do not measure live-model savings or task accuracy. The older `bench:tools` scenario scripts use a separate exploratory method.
+
+**from-paper:** The runtime design draws on the [SKILL.state paper](https://arxiv.org/abs/2608.26263). Research results do not establish this implementation's accuracy or universal compatibility. The linked research notes summarize paper results, not measurements of this proxy.
 
 ## License
 

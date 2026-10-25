@@ -42,13 +42,10 @@
     "llm",
     "agent",
     "skillstate",
-    "token-savings",
+    "structured-state",
     "context-management",
-    "long-horizon",
     "proxy",
-    "openai-compatible",
-    "anthropic",
-    "prompt-compression"
+    "typescript"
   ],
   "repository": {
     "type": "git",
