@@ -13,6 +13,33 @@ describe("SseParser", () => {
     const p = new SseParser();
     expect(p.feed("event: thing\ndata: a\ndata: b\n\n")).toEqual([{ event: "thing", data: "a\nb" }]);
   });
+
+  it("parses CR-only line endings", () => {
+    const p = new SseParser();
+    expect(p.feed("event: msg\rdata: hello\r\r")).toEqual([{ event: "msg", data: "hello" }]);
+    expect(p.end()).toEqual([]);
+  });
+
+  it("parses mixed CR, LF, and CRLF line endings as separate frames", () => {
+    const p = new SseParser();
+    expect(p.feed("data: first\r\rdata: second\n\r\ndata: third\r\n\n")).toEqual([
+      { data: "first" },
+      { data: "second" },
+      { data: "third" },
+    ]);
+  });
+
+  it("does not treat a CRLF split across chunks as a blank line", () => {
+    const p = new SseParser();
+    expect(p.feed("data: hello\r")).toEqual([]);
+    expect(p.feed("\n")).toEqual([]);
+    expect(p.feed("\r\n")).toEqual([{ data: "hello" }]);
+  });
+
+  it("ignores a leading BOM in a string chunk", () => {
+    const p = new SseParser();
+    expect(p.feed("\uFEFFdata: hello\n\n")).toEqual([{ data: "hello" }]);
+  });
 });
 
 describe("BoundedCapture", () => {

@@ -8,58 +8,106 @@ export interface SseFrame {
 export class SseParser {
   private buffer = "";
   private readonly decoder = new TextDecoder();
+  private started = false;
+  // A CR at the end of a chunk already terminated its line; if the next chunk
+  // opens with LF, that LF is the second half of the same CRLF, not a blank line.
+  private swallowLf = false;
+  private event: string | undefined;
+  private data: string[] = [];
+  private frameBytes = 0;
+  private frameLines = 0;
 
   constructor(private readonly maxFrameBytes = 1024 * 1024) {
     if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes <= 0) throw new RangeError("invalid SSE frame limit");
   }
 
-  private checkSize(value: string): void {
-    if (Buffer.byteLength(value, "utf8") > this.maxFrameBytes) {
+  private checkSize(bytes: number): void {
+    if (bytes > this.maxFrameBytes) {
       this.buffer = "";
+      this.event = undefined;
+      this.data = [];
+      this.frameBytes = 0;
+      this.frameLines = 0;
+      this.swallowLf = false;
       throw new RangeError("SSE frame exceeded configured byte limit");
     }
   }
 
-  feed(chunk: string | Uint8Array): SseFrame[] {
-    this.buffer += typeof chunk === "string" ? chunk : this.decoder.decode(chunk, { stream: true });
-    this.buffer = this.buffer.replace(/\r\n/g, "\n");
-    const frames: SseFrame[] = [];
-    while (true) {
-      const boundary = this.buffer.indexOf("\n\n");
-      if (boundary < 0) break;
-      const raw = this.buffer.slice(0, boundary);
-      this.buffer = this.buffer.slice(boundary + 2);
-      this.checkSize(raw);
-      const frame = this.parse(raw);
-      if (frame) frames.push(frame);
+  private append(text: string): void {
+    if (this.swallowLf && text.length > 0) {
+      if (text.startsWith("\n")) text = text.slice(1);
+      this.swallowLf = false;
     }
-    this.checkSize(this.buffer);
+    this.buffer += text;
+    if (!this.started && this.buffer.length > 0) {
+      // The event-stream format ignores one leading BOM. Byte chunks lose it in
+      // the decoder, but string chunks can still carry it.
+      if (this.buffer.startsWith("\uFEFF")) this.buffer = this.buffer.slice(1);
+      this.started = true;
+    }
+  }
+
+  feed(chunk: string | Uint8Array): SseFrame[] {
+    this.append(typeof chunk === "string" ? chunk : this.decoder.decode(chunk, { stream: true }));
+    const frames: SseFrame[] = [];
+    // Lines end with CRLF, LF, or a lone CR; a blank line dispatches the frame.
+    for (;;) {
+      const end = this.buffer.search(/[\r\n]/);
+      if (end < 0) break;
+      const line = this.buffer.slice(0, end);
+      if (this.buffer[end] === "\r") {
+        if (this.buffer[end + 1] === "\n") this.buffer = this.buffer.slice(end + 2);
+        else {
+          this.buffer = this.buffer.slice(end + 1);
+          this.swallowLf = this.buffer.length === 0;
+        }
+      } else {
+        this.buffer = this.buffer.slice(end + 1);
+      }
+      this.line(line, frames);
+    }
+    this.checkSize(Buffer.byteLength(this.buffer, "utf8"));
     return frames;
   }
 
   end(): SseFrame[] {
-    this.buffer += this.decoder.decode();
-    this.checkSize(this.buffer);
-    if (!this.buffer.trim()) { this.buffer = ""; return []; }
-    const frame = this.parse(this.buffer.replace(/\r\n/g, "\n"));
-    this.buffer = "";
-    return frame ? [frame] : [];
+    this.append(this.decoder.decode());
+    this.checkSize(Buffer.byteLength(this.buffer, "utf8"));
+    const frames: SseFrame[] = [];
+    if (this.buffer.length > 0) {
+      const line = this.buffer;
+      this.buffer = "";
+      this.line(line, frames);
+    }
+    this.dispatch(frames);
+    return frames;
   }
 
-  private parse(raw: string): SseFrame | null {
-    let event: string | undefined;
-    const data: string[] = [];
-    for (const line of raw.split("\n")) {
-      if (!line || line.startsWith(":")) continue;
-      const colon = line.indexOf(":");
-      const field = colon < 0 ? line : line.slice(0, colon);
-      let value = colon < 0 ? "" : line.slice(colon + 1);
-      if (value.startsWith(" ")) value = value.slice(1);
-      if (field === "event") event = value;
-      if (field === "data") data.push(value);
+  private line(line: string, frames: SseFrame[]): void {
+    if (line === "") {
+      this.dispatch(frames);
+      return;
     }
-    if (!event && data.length === 0) return null;
-    return { ...(event ? { event } : {}), data: data.join("\n") };
+    this.frameBytes += Buffer.byteLength(line, "utf8") + (this.frameLines > 0 ? 1 : 0);
+    this.frameLines++;
+    this.checkSize(this.frameBytes);
+    if (line.startsWith(":")) return;
+    const colon = line.indexOf(":");
+    const field = colon < 0 ? line : line.slice(0, colon);
+    let value = colon < 0 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "event") this.event = value;
+    if (field === "data") this.data.push(value);
+  }
+
+  private dispatch(frames: SseFrame[]): void {
+    if (this.event || this.data.length > 0) {
+      frames.push({ ...(this.event ? { event: this.event } : {}), data: this.data.join("\n") });
+    }
+    this.event = undefined;
+    this.data = [];
+    this.frameBytes = 0;
+    this.frameLines = 0;
   }
 }
 
